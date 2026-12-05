@@ -49,8 +49,14 @@
 		pageSize?: number;
 		/** Where the day page's "Back to …" link returns (td-8a7e37); see $lib/return-to. */
 		back?: string;
+		/**
+		 * The "Who is this?" note and the Claude sort button at the top. Off
+		 * where the page already shows both on the name itself (Find duplicates
+		 * cards), so the same note isn't editable in two places.
+		 */
+		showNote?: boolean;
 	}
-	const { entityId, options, onmoved, onchanged, pageSize = 15, back }: Props = $props();
+	const { entityId, options, onmoved, onchanged, pageSize = 15, back, showNote = true }: Props = $props();
 
 	interface Snip {
 		where: 'text' | 'note' | 'none';
@@ -389,7 +395,7 @@
 </script>
 
 <div class="em">
-	{#if canonical && entityType === 'person'}
+	{#if showNote && canonical && entityType === 'person'}
 		<!-- The note Claude reads when sorting a crowded name (td-2b4172). -->
 		<div class="who">
 			<form

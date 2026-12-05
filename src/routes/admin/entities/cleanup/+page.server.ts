@@ -34,7 +34,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	const t = url.searchParams.get('type') ?? 'person';
 	const type = isEntityType(t) ? t : 'person';
 
-	const [{ groups, notSame }, checks, unused, canonical, notes] = await Promise.all([
+	const [{ groups, notSame }, checks, unused, canonical, notes, sorts] = await Promise.all([
 		loadGroups(type),
 		loadChecks(type),
 		loadUnused(type),
@@ -45,6 +45,14 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		// "Who is this?" notes (td-2b4172): the merge confirm shows how they'll be joined.
 		query<{ id: string; note: string }>(
 			`SELECT id, metadata->>'note' AS note FROM entities WHERE entity_type = $1 AND alias_of_entity_id IS NULL AND metadata ? 'note'`,
+			[type]
+		),
+		// Claude sorts under way or waiting for review, for each card's sort button.
+		query<{ entity_id: string; status: 'building' | 'ready' }>(
+			`SELECT DISTINCT ON (r.entity_id) r.entity_id, r.status
+			   FROM entity_sort_runs r JOIN entities e ON e.id = r.entity_id
+			  WHERE e.entity_type = $1 AND r.status IN ('building', 'ready')
+			  ORDER BY r.entity_id, (r.status = 'building') DESC`,
 			[type]
 		)
 	]);
@@ -76,7 +84,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		unused,
 		notSame: notSame.pairs,
 		canonical: canonical.rows.map((r) => ({ id: Number(r.id), display_name: r.display_name })),
-		notes: Object.fromEntries(notes.rows.map((r) => [Number(r.id), r.note])) as Record<number, string>
+		notes: Object.fromEntries(notes.rows.map((r) => [Number(r.id), r.note])) as Record<number, string>,
+		sorts: Object.fromEntries(sorts.rows.map((r) => [Number(r.entity_id), r.status])) as Record<number, 'building' | 'ready'>
 	};
 };
 

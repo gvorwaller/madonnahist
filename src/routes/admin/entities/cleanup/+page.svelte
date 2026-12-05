@@ -4,7 +4,8 @@
 	import { enhance } from '$lib/forms';
 	import Modal from '$lib/components/Modal.svelte';
 	import EntityMentions from '$lib/components/EntityMentions.svelte';
-	import { joinNotes } from '$lib/entity-sort';
+	import EntityNote from '$lib/components/EntityNote.svelte';
+	import { joinNotes, SORT_MIN_DAYS } from '$lib/entity-sort';
 	import { MAX_CHECK_CANDIDATES, type Verdict } from '$lib/entity-check';
 
 	/**
@@ -347,6 +348,28 @@
 			<p class="empty">No likely duplicates among these {TABS.find((t) => t.type === data.type)?.label.toLowerCase()}.</p>
 		{/if}
 
+		<!--
+			On each person's name, not inside "Entries for …": the "Who is this?"
+			note Claude reads, and the button that sorts a crowded name's days.
+		-->
+		{#snippet nameTools(id: number, name: string, count: number)}
+			{#if data.type === 'person'}
+				{@const sort = data.sorts[id]}
+				<div class="name-tools">
+					{#if sort || count >= SORT_MIN_DAYS}
+						<a class="sort-link" href="/admin/entities/{id}/sort"
+							>{sort === 'ready'
+								? `Review Claude's proposals for ${name}`
+								: sort === 'building'
+									? `Continue sorting ${name} with Claude`
+									: `Sort these ${count} days with Claude`}</a
+						>
+					{/if}
+					<EntityNote {id} {name} note={data.notes[id] ?? null} />
+				</div>
+			{/if}
+		{/snippet}
+
 		{#each visible.slice(0, shown) as g, gi (g.main.id)}
 			{@const mainChecking = checking[g.main.id]}
 			<section class="card" data-group aria-labelledby="g-{g.main.id}">
@@ -357,9 +380,10 @@
 					</h3>
 					<span class="tier {g.tier}">{g.tier === 'likely' ? 'Very likely' : 'Possibly'}</span>
 				</div>
+				{@render nameTools(g.main.id, g.main.name, g.main.count)}
 				<details class="entries" ontoggle={(e) => markOpened(`m${g.main.id}`, e)}>
 					<summary>Entries for {g.main.name}</summary>
-					{#if opened[`m${g.main.id}`]}<EntityMentions entityId={g.main.id} options={data.canonical} back={backTo(g.main.id)} onchanged={mentionsChanged} />{/if}
+					{#if opened[`m${g.main.id}`]}<EntityMentions entityId={g.main.id} options={data.canonical} back={backTo(g.main.id)} onchanged={mentionsChanged} showNote={false} />{/if}
 				</details>
 
 				<ul class="cands">
@@ -372,6 +396,7 @@
 								<span class="cand-name">{c.name}</span>
 								<span class="meta">{c.count} {c.count === 1 ? 'day' : 'days'}{c.years ? `, ${c.years}` : ''}</span>
 							</div>
+							{@render nameTools(c.id, c.name, c.count)}
 							<p class="why">Suggested because: {reasonText(c, g.main.name)}.</p>
 							{#if c.outside > 0}
 								<p class="warn">
@@ -393,7 +418,7 @@
 							{/if}
 							<details class="entries" ontoggle={(e) => markOpened(`c${g.main.id}:${c.id}`, e)}>
 								<summary>Entries for {c.name}</summary>
-								{#if opened[`c${g.main.id}:${c.id}`]}<EntityMentions entityId={c.id} options={data.canonical} back={backTo(g.main.id)} onchanged={mentionsChanged} />{/if}
+								{#if opened[`c${g.main.id}:${c.id}`]}<EntityMentions entityId={c.id} options={data.canonical} back={backTo(g.main.id)} onchanged={mentionsChanged} showNote={false} />{/if}
 							</details>
 							<div class="cand-actions" role="group" aria-label="Is {c.name} the same {kindWord[data.type]} as {g.main.name}?">
 								<span class="ask">Same {kindWord[data.type]} as "{g.main.name}"?</span>
@@ -811,6 +836,33 @@
 	.cand {
 		border-top: 1px solid #eee;
 		padding-top: 0.6rem;
+	}
+	.name-tools {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: 0.5rem 0.8rem;
+		margin: 0.4rem 0;
+	}
+	.sort-link {
+		display: inline-flex;
+		align-items: center;
+		min-height: 44px;
+		padding: 0 0.9rem;
+		border-radius: 6px;
+		background: #1a4731;
+		border: 1px solid #1a4731;
+		color: #fff;
+		font-weight: 600;
+		font-size: 0.9rem;
+		text-decoration: none;
+	}
+	.sort-link:hover {
+		background: #12331f;
+	}
+	.sort-link:focus-visible {
+		outline: 3px solid #1a4731;
+		outline-offset: 2px;
 	}
 	.cand-row {
 		display: flex;

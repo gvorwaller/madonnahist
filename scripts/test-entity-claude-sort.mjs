@@ -914,7 +914,46 @@ async function main() {
 	check('…a step on it does nothing', st.body.state === 'gone');
 	r = await act(admin, S, 'accept', { runId: run2, kind: 'person', targetId: SETH, dayId: [fill[1]] });
 	check('…accepting from it says to sort the survivor', r.type === 'failure' && /spelling of "Zqxcsdavid Survivor"/.test(r.error), r.error);
+
+	// ── Find duplicates cards: the note and the sort button on each name ──
+	// Not hidden inside "Entries for …" (Gaylon, 2026-12-05: the page "looks
+	// precisely the same as before").
+	const CARD = await mkEnt('Zqxcskaleidoscope');
+	const CARDSM = await mkEnt('Zqxcskaleidoscope Zqxcssmith');
+	for (let i = 0; i < 21; i++) await link(await mkDay(`Zqxcskaleidoscope came by (${i}).`), CARD);
+	await link(await mkDay('Zqxcskaleidoscope Zqxcssmith wrote.'), CARDSM);
+	let main = await cardOf(admin, CARD);
+	check('card: the crowded name has "Sort these 21 days with Claude" on it', sortButton(main, CARD) === 'Sort these 21 days with Claude', `${sortButton(main, CARD)} | ${main.slice(0, 300)}`);
+	check("card: a name with 1 day has no sort button", sortButton(main, CARDSM) === null);
+	check('card: each name offers "Who is this? Add a note"', occurrences(main, 'Who is this? Add a note') === 2, `${occurrences(main, 'Who is this? Add a note')}: ${[...main.matchAll(/class="cand-name[^"]*">([^<]*)</g)].map((m) => m[1]).join(', ')}`);
+	r = await act(admin, '/admin/entities', 'setNote', { id: CARDSM, note: 'Zqxcskaleidoscope\'s neighbor; wife Ann', shown: '' });
+	check('card: a note saved…', r.type === 'success', JSON.stringify(r));
+	main = await cardOf(admin, CARD);
+	check('…shows on its name, with Edit note', /Who is this:/.test(main) && main.includes('neighbor; wife Ann') && main.includes('>Edit note<') && occurrences(main, 'Who is this? Add a note') === 1);
+	const cr = (await startSort(admin, CARD, { with: CARDSM })).data.started?.runId;
+	main = await cardOf(admin, CARD);
+	check('card: a sort under way says Continue sorting', sortButton(main, CARD) === 'Continue sorting Zqxcskaleidoscope with Claude', String(sortButton(main, CARD)));
+	await sortAll(admin, CARD, cr);
+	main = await cardOf(admin, CARD);
+	check("card: a finished sort says Review Claude's proposals", sortButton(main, CARD) === "Review Claude's proposals for Zqxcskaleidoscope", String(sortButton(main, CARD)));
 }
+
+/** The server-rendered Find duplicates card whose main name is `id`. */
+async function cardOf(cookie, id) {
+	const res = await fetch(`${BASE}/admin/entities/cleanup?type=person`, { headers: { cookie }, redirect: 'manual' });
+	const html = await res.text();
+	const at = html.indexOf(`aria-labelledby="g-${id}"`);
+	if (at < 0) return '';
+	const end = html.indexOf('<section', at);
+	return html.slice(at, end < 0 ? undefined : end);
+}
+const htmlText = (t) => t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&').trim();
+/** The text of the card's sort button for name `id`, or null. */
+function sortButton(html, id) {
+	const m = html.match(new RegExp(`href="/admin/entities/${id}/sort"[^>]*>([^<]*)<`));
+	return m ? htmlText(m[1]) : null;
+}
+const occurrences = (html, text) => html.split(text).length - 1;
 
 const SUITE_LOCK = [81098, 3];
 const suiteLock = await owner.connect();
