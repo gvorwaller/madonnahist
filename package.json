@@ -38,6 +38,7 @@
 		"test:dialogs": "tsx scripts/test-dialogs.ts",
 		"test:entity-matcher": "tsx scripts/test-entity-matcher.ts",
 		"test:entity-cleanup": "node scripts/test-entity-cleanup.mjs",
+		"test:entity-sorting": "node scripts/test-entity-sorting.mjs",
 		"format": "prettier --write .",
 		"lint": "prettier --check ."
 	},

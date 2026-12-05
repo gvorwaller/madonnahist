@@ -13,6 +13,7 @@
  * labelled rather than faked.
  */
 import { query } from '$lib/db';
+import { clueJsRegex, cluePgPattern } from '$lib/clue';
 
 export interface Snippet {
 	where: 'text' | 'note' | 'none';
@@ -29,6 +30,11 @@ export interface EvidenceDay {
 	/** Names in the family that link this day, when not just the entity itself. */
 	via: string[];
 	snippet: Snippet;
+	/**
+	 * With a clue: where the clue matched, when that isn't already inside
+	 * `snippet` (td-7e04c0). Null when there's no clue, or it shows there.
+	 */
+	clueSnippet: Snippet | null;
 }
 
 export interface Family {
@@ -37,6 +43,8 @@ export interface Family {
 	entityType: string;
 	/** Canonical id: the family this entity belongs to (itself when canonical). */
 	canonicalId: number;
+	/** The canonical name: what a move or removal from this list acts on (AGY2 8). */
+	familyName: string;
 	/** Ids whose links count as this entity's days. */
 	memberIds: number[];
 	names: string[];
@@ -50,11 +58,13 @@ export async function loadFamily(id: number): Promise<Family | null> {
 	const r = self.rows[0];
 	if (!r) return null;
 	if (r.alias_of_entity_id !== null) {
+		const canon = await query<{ display_name: string }>(`SELECT display_name FROM entities WHERE id = $1`, [r.alias_of_entity_id]);
 		return {
 			id,
 			displayName: r.display_name,
 			entityType: r.entity_type,
 			canonicalId: Number(r.alias_of_entity_id),
+			familyName: canon.rows[0]?.display_name ?? r.display_name,
 			memberIds: [id],
 			names: [r.display_name]
 		};
@@ -68,6 +78,7 @@ export async function loadFamily(id: number): Promise<Family | null> {
 		displayName: r.display_name,
 		entityType: r.entity_type,
 		canonicalId: id,
+		familyName: r.display_name,
 		memberIds: members.rows.map((m) => Number(m.id)),
 		names: members.rows.map((m) => m.display_name)
 	};
@@ -98,9 +109,34 @@ export function snippetFor(text: string | null, note: string | null, names: stri
 			};
 		}
 	}
-	const t = (text ?? note ?? '').replace(/\s+/g, ' ').trim();
+	// `||`, not `??`: an empty corrected text with a note still shows the note (AGY2 8).
+	const t = (text || note || '').replace(/\s+/g, ' ').trim();
 	const head = t.slice(0, radius * 2) + (t.length > radius * 2 ? '…' : '');
 	return { where: 'none', before: head, match: '', after: '' };
+}
+
+/** Where the clue first matches: the corrected text, else the note. Null if neither. */
+export function clueSnippetFor(text: string | null, note: string | null, clue: string, radius = RADIUS): Snippet | null {
+	const re = clueJsRegex(clue);
+	for (const [where, raw] of [
+		['text', text],
+		['note', note]
+	] as const) {
+		const t = (raw ?? '').replace(/\s+/g, ' ').trim();
+		const m = t ? re.exec(t) : null;
+		if (!m) continue;
+		const idx = m.index;
+		const len = m[0].length;
+		const start = Math.max(0, idx - radius);
+		const end = Math.min(t.length, idx + len + radius);
+		return {
+			where,
+			before: (start > 0 ? '…' : '') + t.slice(start, idx),
+			match: t.slice(idx, idx + len),
+			after: t.slice(idx + len, end) + (end < t.length ? '…' : '')
+		};
+	}
+	return null;
 }
 
 interface DayRow {
@@ -121,36 +157,66 @@ const DAY_SELECT = `
 	  JOIN entities e ON e.id = de.entity_id
 	 WHERE de.entity_id = ANY($1::bigint[])`;
 
-function toEvidence(f: Family, r: DayRow): EvidenceDay {
+function toEvidence(f: Family, r: DayRow, clue: string | null = null): EvidenceDay {
+	const snippet = snippetFor(r.corrected_text, r.day_narrative, f.names);
+	let clueSnippet: Snippet | null = null;
+	if (clue) {
+		const shown = `${snippet.before}${snippet.match}${snippet.after}`;
+		clueSnippet = clueJsRegex(clue).test(shown) ? null : clueSnippetFor(r.corrected_text, r.day_narrative, clue);
+	}
 	return {
 		dayId: Number(r.day_id),
 		entryDate: r.entry_date,
 		human: r.human,
 		via: r.via.length === 1 && r.via[0] === f.displayName ? [] : r.via,
-		snippet: snippetFor(r.corrected_text, r.day_narrative, f.names)
+		snippet,
+		clueSnippet
 	};
 }
 
-/** One page of days, oldest first, after the cursor `${date},${dayId}`. */
+/** SQL condition: the day's text or note matches the clue pattern in parameter $n. */
+export const CLUE_SQL = (n: number, cd = 'cd') =>
+	`(coalesce(${cd}.corrected_text, '') ~* $${n} OR coalesce(${cd}.day_narrative, '') ~* $${n})`;
+
+/**
+ * One page of days, oldest first, after the cursor `${date},${dayId}`.
+ * With a clue (already normalized, see $lib/clue), only days whose
+ * text or note mentions it, plus `total`: how many such days there are.
+ */
 export async function familyDays(
 	f: Family,
-	opts: { after?: { date: string; dayId: number } | null; limit: number }
-): Promise<{ days: EvidenceDay[]; next: string | null }> {
+	opts: { after?: { date: string; dayId: number } | null; limit: number; clue?: string | null }
+): Promise<{ days: EvidenceDay[]; next: string | null; total: number | null }> {
+	const clue = opts.clue ?? null;
 	const params: unknown[] = [f.memberIds, opts.limit + 1];
-	let cursor = '';
+	let where = '';
+	if (clue) {
+		params.push(cluePgPattern(clue));
+		where += ` AND ${CLUE_SQL(params.length)}`;
+	}
 	if (opts.after) {
 		params.push(opts.after.date, opts.after.dayId);
-		cursor = `AND (cd.entry_date, cd.id) > ($3::date, $4::int)`;
+		where += ` AND (cd.entry_date, cd.id) > ($${params.length - 1}::date, $${params.length}::int)`;
 	}
 	const res = await query<DayRow>(
-		`${DAY_SELECT} ${cursor}
+		`${DAY_SELECT} ${where}
 		 GROUP BY cd.id ORDER BY cd.entry_date, cd.id LIMIT $2`,
 		params
 	);
 	const rows = res.rows.slice(0, opts.limit);
 	const last = rows[rows.length - 1];
 	const next = res.rows.length > opts.limit && last ? `${last.entry_date},${last.day_id}` : null;
-	return { days: rows.map((r) => toEvidence(f, r)), next };
+	let total: number | null = null;
+	if (clue) {
+		const c = await query<{ n: number }>(
+			`SELECT count(DISTINCT cd.id)::int AS n
+			   FROM day_entities de JOIN calendar_days cd ON cd.id = de.day_id
+			  WHERE de.entity_id = ANY($1::bigint[]) AND ${CLUE_SQL(2)}`,
+			[f.memberIds, cluePgPattern(clue)]
+		);
+		total = c.rows[0]?.n ?? 0;
+	}
+	return { days: rows.map((r) => toEvidence(f, r, clue)), next, total };
 }
 
 /** Parse a `${date},${dayId}` cursor; null when absent or malformed. */
@@ -190,4 +256,35 @@ export async function sampleDays(f: Family, max: number, span?: { first: string;
 		ids
 	]);
 	return res.rows.map((r) => toEvidence(f, r));
+}
+
+export interface RemovedDay {
+	dayId: number;
+	entryDate: string;
+	/** `blocked_at::text`, exact to the microsecond: Put back sends it back as the version it saw (AGY2 3). */
+	blockedAt: string;
+	snippet: Snippet;
+}
+
+/**
+ * Days the admin said aren't about this name ("Not a person", td-7e04c0):
+ * its 'removed' blocks, oldest day first. Blocks are always on canonical
+ * ids, so an alias has none of its own. Days moved to another name aren't
+ * listed: moving them back from that name undoes those.
+ */
+export async function removedDays(f: Family): Promise<RemovedDay[]> {
+	if (f.canonicalId !== f.id) return [];
+	const res = await query<{ day_id: string; entry_date: string; blocked_at: string; corrected_text: string | null; day_narrative: string | null }>(
+		`SELECT b.day_id, cd.entry_date::text AS entry_date, b.blocked_at::text AS blocked_at, cd.corrected_text, cd.day_narrative
+		   FROM day_entity_blocks b JOIN calendar_days cd ON cd.id = b.day_id
+		  WHERE b.entity_id = $1 AND b.reason = 'removed'
+		  ORDER BY cd.entry_date, cd.id`,
+		[f.id]
+	);
+	return res.rows.map((r) => ({
+		dayId: Number(r.day_id),
+		entryDate: r.entry_date,
+		blockedAt: r.blocked_at,
+		snippet: snippetFor(r.corrected_text, r.day_narrative, f.names)
+	}));
 }

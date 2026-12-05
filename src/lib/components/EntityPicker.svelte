@@ -9,7 +9,10 @@
 		selectedId = $bindable(null),
 		placeholder = 'Type a name…',
 		inputLabel = 'Search entities',
-		inline = false
+		inline = false,
+		allowCreate = false,
+		newName = $bindable(null),
+		takenNames = []
 	}: {
 		options: Option[];
 		selectedId?: number | null;
@@ -22,6 +25,20 @@
 		 * would be cut off and its last choices couldn't be tapped.
 		 */
 		inline?: boolean;
+		/**
+		 * Offer `Create "…"` for typed text that isn't already a name
+		 * (td-7e04c0). Choosing it sets `newName` and clears `selectedId`;
+		 * the server makes the name only if the action succeeds.
+		 */
+		allowCreate?: boolean;
+		/** The new name chosen with `Create "…"`, or null. */
+		newName?: string | null;
+		/**
+		 * Names that exist but aren't offered (e.g. the name being sorted):
+		 * no `Create "…"` for them either (CODEX9 code review #2). The server
+		 * checks again under its lock.
+		 */
+		takenNames?: string[];
 	} = $props();
 
 	// Initialize the text from an existing selection (e.g. editing an alias
@@ -42,8 +59,32 @@
 		return options.filter((o) => o.display_name.toLowerCase().includes(q)).slice(0, 12);
 	});
 
+	// The typed text, tidied, when it isn't an existing name (any case).
+	const createText = $derived.by(() => {
+		if (!allowCreate) return null;
+		const t = queryText.replace(/\s+/g, ' ').trim();
+		if (t === '' || t.length > 100) return null;
+		const low = t.toLowerCase();
+		const tidy = (n: string) => n.replace(/\s+/g, ' ').trim().toLowerCase();
+		if (takenNames.some((n) => tidy(n) === low)) return null;
+		return options.some((o) => tidy(o.display_name) === low) ? null : t;
+	});
+
+	function chooseNew(t: string) {
+		selectedId = null;
+		newName = t;
+		queryText = t;
+		open = false;
+		if (wrapper?.contains(document.activeElement) && document.activeElement !== input) {
+			refocusing = true;
+			input?.focus();
+			refocusing = false;
+		}
+	}
+
 	function choose(o: Option) {
 		selectedId = o.id;
+		newName = null;
 		queryText = o.display_name;
 		open = false;
 		// Chosen from the keyboard (Tab to an option, Enter): that option is
@@ -61,6 +102,7 @@
 		// Any typing invalidates the previous selection until a new choice.
 		open = true;
 		selectedId = null;
+		newName = null;
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
@@ -68,6 +110,7 @@
 			// Choose the top match instead of submitting the surrounding form.
 			e.preventDefault();
 			if (open && filtered.length > 0) choose(filtered[0]);
+			else if (open && createText) chooseNew(createText);
 		} else if (e.key === 'Escape' && open) {
 			// Close the list without also closing a surrounding modal: a
 			// native <dialog> closes on Escape unless the key is cancelled.
@@ -82,6 +125,7 @@
 		open = false;
 		const sel = options.find((o) => o.id === selectedId);
 		if (sel) queryText = sel.display_name;
+		else if (newName) queryText = newName;
 	}
 </script>
 
@@ -125,8 +169,22 @@
 					</button>
 				</li>
 			{:else}
-				<li class="picker-empty">No matches</li>
+				{#if !createText}<li class="picker-empty">No matches</li>{/if}
 			{/each}
+			{#if createText}
+				<li>
+					<button
+						type="button"
+						class="picker-option picker-create"
+						onpointerdown={(e) => e.preventDefault()}
+						onclick={() => chooseNew(createText)}
+						role="option"
+						aria-selected={newName === createText}
+					>
+						Create "{createText}"
+					</button>
+				</li>
+			{/if}
 			{#if queryText.trim() === '' && options.length > 12}
 				<li class="picker-empty">Type to search {options.length} entries…</li>
 			{/if}
@@ -191,6 +249,11 @@
 		outline: none;
 	}
 	.picker-option[aria-selected='true'] {
+		font-weight: 600;
+	}
+	.picker-create {
+		border-top: 1px solid #ddd;
+		color: #1a4731;
 		font-weight: 600;
 	}
 	.picker-empty {

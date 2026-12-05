@@ -1,12 +1,53 @@
-import { query, withTransaction } from '$lib/db';
+import { query } from '$lib/db';
 import { error, fail } from '@sveltejs/kit';
-import { deleteUnused, graphWrite, mergeEntities, moveDay, setAlias, toId } from '$lib/server/entity-graph';
+import { MAX_BULK_DAYS } from '$lib/entity-sorting';
+import { normalizeClue } from '$lib/clue';
+import {
+	deleteUnused,
+	graphWrite,
+	mergeEntities,
+	moveDays,
+	putBack,
+	removeDays,
+	renameEntity,
+	setAlias,
+	toId,
+	UNUSED_SQL,
+	type DayChangeResult
+} from '$lib/server/entity-graph';
 import type { Actions, PageServerLoad } from './$types';
 
 const ENTITY_TYPES = ['person', 'place', 'event'] as const;
 type EntityType = (typeof ENTITY_TYPES)[number];
 
-const MAX_DISPLAY_NAME_LENGTH = 100;
+/** The posted day ids: each a valid id, at most MAX_BULK_DAYS distinct ones. Null if not. */
+function dayIdsOf(data: FormData): number[] | null {
+	const raw = data.getAll('dayId');
+	if (raw.length === 0 || raw.length > MAX_BULK_DAYS) return null;
+	const ids = raw.map(toId);
+	if (ids.some((x) => x === null)) return null;
+	return [...new Set(ids as number[])];
+}
+
+/** An optional clue: absent or blank means none; anything else must be a valid clue. */
+function clueOf(data: FormData): string | null | undefined {
+	const raw = data.get('clue');
+	if (raw === null || (typeof raw === 'string' && raw.trim() === '')) return null;
+	return normalizeClue(raw) ?? undefined;
+}
+
+/** What the page shows after a move or removal: the count, then every day left alone and why. */
+function report(r: DayChangeResult, verb: 'Moved' | 'Removed') {
+	const n = r.changed.length;
+	const days = `${n} ${n === 1 ? 'day' : 'days'}`;
+	let done = verb === 'Moved' ? `Moved ${days} from "${r.fromName}" to "${r.toName}".` : `Removed ${days} from "${r.fromName}".`;
+	if (r.alreadyLinked.length > 0) {
+		const k = r.alreadyLinked.length;
+		done += ` ${k} of them already linked to "${r.toName}", so ${k === 1 ? 'it' : 'they'} only lost "${r.fromName}".`;
+	}
+	if (r.leftOut.length > 0) done += ` ${r.leftOut.length} left on "${r.fromName}".`;
+	return { done, leftOut: r.leftOut };
+}
 
 function requireAdmin(locals: App.Locals) {
 	if (!locals.user || locals.user.role !== 'admin') {
@@ -23,6 +64,10 @@ interface EntityRow {
 	alias_of_display_name: string | null;
 	alias_of_slug: string | null;
 	mention_count: number;
+	/** Days removed from it with "Not a person" (canonical names only). */
+	removed_count: number;
+	/** Delete would succeed (UNUSED_SQL), so the button is shown (AGY2 8). */
+	is_unused: boolean;
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -42,11 +87,15 @@ export const load: PageServerLoad = async ({ locals }) => {
 		 )
 		 SELECT e.id, e.slug, e.display_name, e.entity_type, e.alias_of_entity_id,
 		        alias.display_name AS alias_of_display_name, alias.slug AS alias_of_slug,
-		        CASE WHEN e.alias_of_entity_id IS NULL THEN COALESCE(fam.n, 0) ELSE COALESCE(direct.n, 0) END AS mention_count
+		        CASE WHEN e.alias_of_entity_id IS NULL THEN COALESCE(fam.n, 0) ELSE COALESCE(direct.n, 0) END AS mention_count,
+		        COALESCE(rem.n, 0) AS removed_count,
+		        (${UNUSED_SQL('e')}) AS is_unused
 		   FROM entities e
 		   LEFT JOIN entities alias ON alias.id = e.alias_of_entity_id
 		   LEFT JOIN direct ON direct.entity_id = e.id
 		   LEFT JOIN fam ON fam.cid = e.id
+		   LEFT JOIN (SELECT entity_id, COUNT(*)::int AS n FROM day_entity_blocks WHERE reason = 'removed' GROUP BY entity_id) rem
+		          ON rem.entity_id = e.id
 		  ORDER BY e.entity_type, e.display_name`
 	);
 
@@ -72,32 +121,11 @@ export const actions: Actions = {
 	rename: async ({ request, locals }) => {
 		requireAdmin(locals);
 		const data = await request.formData();
-		const id = Number(data.get('id'));
-		const displayName = ((data.get('displayName') as string) ?? '').trim();
-
-		if (!Number.isFinite(id)) return fail(400, { error: 'Invalid entity ID' });
-		if (!displayName) return fail(400, { error: 'Display name is required' });
-		if (displayName.length > MAX_DISPLAY_NAME_LENGTH) {
-			return fail(400, { error: `Display name must be ${MAX_DISPLAY_NAME_LENGTH} characters or fewer` });
-		}
-
-		const before = await query<{ display_name: string; entity_type: string }>(
-			`SELECT display_name, entity_type FROM entities WHERE id = $1`,
-			[id]
-		);
-		if (!before.rows[0]) return fail(404, { error: 'Entity not found' });
-
-		await withTransaction(async (client) => {
-			await client.query(`UPDATE entities SET display_name = $2 WHERE id = $1`, [id, displayName]);
-			await client.query(
-				`INSERT INTO audit_log (user_id, action, entity_type, entity_id, before_value, after_value, description)
-				 VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)`,
-				[Number(locals.user!.id), 'entity_rename', 'entities', id,
-				 JSON.stringify({ display_name: before.rows[0].display_name }),
-				 JSON.stringify({ display_name: displayName }),
-				 `Renamed ${before.rows[0].entity_type} "${before.rows[0].display_name}" → "${displayName}"`]
-			);
-		});
+		const id = toId(data.get('id'));
+		if (id === null) return fail(400, { error: 'Invalid entity ID' });
+		const displayName = data.get('displayName');
+		if (typeof displayName !== 'string') return fail(400, { error: 'Display name is required' });
+		return graphWrite((client) => renameEntity(client, id, displayName, Number(locals.user!.id)));
 	},
 
 	setAlias: async ({ request, locals }) => {
@@ -120,14 +148,68 @@ export const actions: Actions = {
 		return graphWrite((client) => mergeEntities(client, targetId, [sourceId], Number(locals.user!.id)));
 	},
 
+	/**
+	 * One day by hand: to an existing name (toId), or to a new one (newName).
+	 * With the clue the list was filtered by, the day must still match it
+	 * (CODEX9 code review #3).
+	 */
 	moveDay: async ({ request, locals }) => {
 		requireAdmin(locals);
 		const data = await request.formData();
 		const dayId = toId(data.get('dayId'));
 		const fromId = toId(data.get('fromId'));
 		const toEntity = toId(data.get('toId'));
-		if (dayId === null || fromId === null || toEntity === null) return fail(400, { error: 'Invalid move' });
-		return graphWrite((client) => moveDay(client, dayId, fromId, toEntity, Number(locals.user!.id)));
+		const newName = data.get('newName');
+		const clue = clueOf(data);
+		const target = toEntity !== null ? { toId: toEntity } : typeof newName === 'string' && newName.trim() ? { newName } : null;
+		if (dayId === null || fromId === null || target === null || clue === undefined) return fail(400, { error: 'Invalid move' });
+		// A day moved by hand: it may override an earlier "not this name".
+		const r = await graphWrite((client) =>
+			moveDays(client, { dayIds: [dayId], fromId, target, clue, overrideDestinationBlock: true, userId: Number(locals.user!.id) })
+		);
+		return 'changed' in r ? report(r, 'Moved') : r;
+	},
+
+	/** "Move all N to…" (td-7e04c0): exactly the days the page listed. */
+	moveDays: async ({ request, locals }) => {
+		requireAdmin(locals);
+		const data = await request.formData();
+		const dayIds = dayIdsOf(data);
+		const fromId = toId(data.get('fromId'));
+		const toEntity = toId(data.get('toId'));
+		const newName = data.get('newName');
+		const clue = clueOf(data);
+		const target = toEntity !== null ? { toId: toEntity } : typeof newName === 'string' && newName.trim() ? { newName } : null;
+		if (dayIds === null || fromId === null || target === null || clue === undefined) return fail(400, { error: 'Invalid move' });
+		const r = await graphWrite((client) =>
+			moveDays(client, { dayIds, fromId, target, clue, overrideDestinationBlock: false, userId: Number(locals.user!.id) })
+		);
+		return 'changed' in r ? report(r, 'Moved') : r;
+	},
+
+	/** "Not a person" for one day or all listed (td-7e04c0 Part 2). */
+	removeDays: async ({ request, locals }) => {
+		requireAdmin(locals);
+		const data = await request.formData();
+		const dayIds = dayIdsOf(data);
+		const fromId = toId(data.get('fromId'));
+		const clue = clueOf(data);
+		if (dayIds === null || fromId === null || clue === undefined) return fail(400, { error: 'Invalid removal' });
+		const r = await graphWrite((client) => removeDays(client, { dayIds, fromId, clue, userId: Number(locals.user!.id) }));
+		return 'changed' in r ? report(r, 'Removed') : r;
+	},
+
+	/** Undo one "Not a person", only if it's exactly the removal the page showed. */
+	putBack: async ({ request, locals }) => {
+		requireAdmin(locals);
+		const data = await request.formData();
+		const dayId = toId(data.get('dayId'));
+		const entityId = toId(data.get('entityId'));
+		const blockedAt = data.get('blockedAt');
+		const valid = typeof blockedAt === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?[+-]\d{2}(:\d{2})?$/.test(blockedAt);
+		if (dayId === null || entityId === null || !valid) return fail(400, { error: 'Invalid request' });
+		const r = await graphWrite((client) => putBack(client, dayId, entityId, blockedAt as string, Number(locals.user!.id)));
+		return 'date' in r ? { done: `Put ${r.date} back on "${r.name}".` } : r;
 	},
 
 	delete: async ({ request, locals }) => {

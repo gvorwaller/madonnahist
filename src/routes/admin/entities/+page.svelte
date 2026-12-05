@@ -99,6 +99,10 @@
 	let open = $state<Record<EntityType, boolean>>({ person: true, place: true, event: true });
 	let inSearch = $state<Partial<Record<EntityType, boolean>>>({});
 	onMount(() => {
+		// ?q=Name: Find duplicates links here after removing a name's last day,
+		// so its "Removed days" stay reachable (td-7e04c0, CODEX 7).
+		const q = new URLSearchParams(location.search).get('q');
+		if (q) search = q.slice(0, 100);
 		try {
 			const saved = JSON.parse(localStorage.getItem(OPEN_KEY) ?? 'null');
 			if (saved && typeof saved === 'object') {
@@ -277,7 +281,7 @@
 									{#if editingId === e.id}
 										<form
 											method="POST"
-											action="?/rename"
+											action="/admin/entities?/rename"
 											use:enhance={() => {
 												return ({ result, update }) => {
 													if (result.type === 'failure') {
@@ -302,14 +306,14 @@
 								</td>
 								<td class="slug-cell">{e.slug}</td>
 								<td class="col-num">
-									{#if e.mention_count > 0}
+									{#if e.mention_count > 0 || e.removed_count > 0}
 										<button
 											class="mention-toggle"
 											onclick={() => toggleMentions(e.id)}
 											aria-expanded={Boolean(mentionsOpen[e.id])}
-											title="Show example entries mentioning this name"
 										>
-											{e.mention_count} {mentionsOpen[e.id] ? '▴' : '▾'}
+											{e.mention_count}{#if e.removed_count > 0}<span class="removed-count"> ({e.removed_count} removed)</span>{/if}
+											{mentionsOpen[e.id] ? '▴' : '▾'}
 										</button>
 									{:else}
 										{e.mention_count}
@@ -319,7 +323,7 @@
 									{#if aliasEditingId === e.id}
 										<form
 											method="POST"
-											action="?/setAlias"
+											action="/admin/entities?/setAlias"
 											use:enhance={() => {
 												return ({ result, update }) => {
 													if (result.type === 'failure') {
@@ -368,7 +372,7 @@
 												</button>
 											{/if}
 										{/if}
-										{#if e.mention_count === 0 && !e.alias_of_display_name}
+										{#if e.is_unused}
 											<button
 												class="btn btn-sm btn-danger"
 												onclick={() => (deleteTarget = { id: e.id, label: e.display_name })}
@@ -412,7 +416,7 @@
 					<button class="btn-cancel" onclick={() => (deleteTarget = null)}>Cancel</button>
 					<form
 						method="POST"
-						action="?/delete"
+						action="/admin/entities?/delete"
 						use:enhance={() => {
 							const t = deleteTarget;
 							return ({ result, update }) => {
@@ -455,7 +459,7 @@
 					<button class="btn-cancel" onclick={() => (mergeTarget = null)}>Cancel</button>
 					<form
 						method="POST"
-						action="?/mergeInto"
+						action="/admin/entities?/mergeInto"
 						use:enhance={() => {
 							const t = mergeTarget;
 							return ({ result, update }) => {
@@ -748,6 +752,10 @@
 		color: #555;
 		font-size: 0.85rem;
 		font-style: italic;
+	}
+	.removed-count {
+		font-size: 0.8rem;
+		color: #3d3d3d;
 	}
 	.mention-toggle {
 		background: none;

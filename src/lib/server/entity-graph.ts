@@ -35,6 +35,10 @@ import { fail, type ActionFailure } from '@sveltejs/kit';
 import { withTransaction } from '$lib/db';
 import { ENTITY_DAY_LOCK_CLASS, ENTITY_GRAPH_LOCK } from '$lib/entity-locks';
 import { pairKey } from '$lib/entity-matcher';
+import { MAX_BULK_DAYS, MAX_DISPLAY_NAME_LENGTH } from '$lib/entity-sorting';
+import { cluePgPattern } from '$lib/clue';
+import { CLUE_SQL } from '$lib/server/entity-evidence';
+import { slugifyTagLabel } from '$lib/server/tags';
 
 export type EntityType = 'person' | 'place' | 'event';
 type Client = pg.PoolClient;
@@ -221,10 +225,15 @@ async function absorb(client: Client, keep: EntityRow, src: EntityRow): Promise<
 	await client.query(`UPDATE entities SET alias_of_entity_id = $2 WHERE alias_of_entity_id = $1`, [src.id, keep.id]);
 	await client.query(`UPDATE entities SET alias_of_entity_id = $2 WHERE id = $1`, [src.id, keep.id]);
 
+	// Blocks keep their reason. When both families block a day, 'removed'
+	// ("not this name at all") wins over 'moved', with the removal's who and
+	// when, so Put back still finds it (CODEX 1, AGY2 5).
 	await client.query(
-		`INSERT INTO day_entity_blocks (day_id, entity_id, blocked_by, blocked_at)
-		 SELECT day_id, $2, blocked_by, blocked_at FROM day_entity_blocks WHERE entity_id = $1
-		 ON CONFLICT (day_id, entity_id) DO NOTHING`,
+		`INSERT INTO day_entity_blocks (day_id, entity_id, blocked_by, blocked_at, reason)
+		 SELECT day_id, $2, blocked_by, blocked_at, reason FROM day_entity_blocks WHERE entity_id = $1
+		 ON CONFLICT (day_id, entity_id) DO UPDATE
+		   SET reason = 'removed', blocked_by = EXCLUDED.blocked_by, blocked_at = EXCLUDED.blocked_at
+		 WHERE EXCLUDED.reason = 'removed' AND day_entity_blocks.reason <> 'removed'`,
 		[src.id, keep.id]
 	);
 	await client.query(`DELETE FROM day_entity_blocks WHERE entity_id = $1`, [src.id]);
@@ -394,57 +403,362 @@ export async function setAlias(client: Client, id: number, targetId: number, use
 	);
 }
 
+/** Every link on these days into `entityId`'s family (itself and its aliases). */
+const FAMILY_SQL = (p: number) => `(SELECT id FROM entities WHERE id = $${p} OR alias_of_entity_id = $${p})`;
+
 /**
- * This day isn't about `fromId`'s family; it's about `toId`. Removes every
- * link on the day into fromId's family, links toId as a human decision,
- * blocks fromId on that day (so re-extraction can't put it back), and clears
- * any block of toId there (moving back works). 409 if the day no longer
- * mentions fromId (another tab moved it already).
+ * Lock the calendar_days rows, after their day locks. Correction and note
+ * saves update these rows without the advisory locks, so this is what stops
+ * a day's text changing between the clue recheck and the write (CODEX 6).
+ * FOR NO KEY UPDATE still lets foreign-key checks from OCR and draft inserts
+ * through (AGY2 6), as with entity rows above.
+ */
+async function lockDayRows(client: Client, dayIds: number[]): Promise<Map<number, string>> {
+	const res = await client.query<{ id: number; entry_date: string }>(
+		`SELECT id, entry_date::text AS entry_date FROM calendar_days WHERE id = ANY($1::int[]) ORDER BY id FOR NO KEY UPDATE`,
+		[dayIds]
+	);
+	return new Map(res.rows.map((r) => [Number(r.id), r.entry_date]));
+}
+
+const listDates = (dates: string[]) =>
+	dates.length <= 3 ? dates.join(', ') : `${dates.slice(0, 3).join(', ')} and ${dates.length - 3} more`;
+
+/**
+ * A new canonical name, made on the spot from "move to…" (td-7e04c0). Only
+ * called after the locks and every check have passed, so a refused move
+ * leaves no new name behind, and the worker (which takes a day lock before
+ * inserting a name) can't be waiting on a name this transaction holds
+ * (CODEX 4).
+ */
+async function createEntityLocked(client: Client, rawName: string, type: EntityType, userId: number): Promise<EntityRow> {
+	const name = rawName.replace(/\s+/g, ' ').trim();
+	if (name === '') throw new EntityGraphError(400, 'Type a name for the new name.');
+	if (name.length > MAX_DISPLAY_NAME_LENGTH) {
+		throw new EntityGraphError(400, `A name must be ${MAX_DISPLAY_NAME_LENGTH} characters or fewer.`);
+	}
+	const slug = slugifyTagLabel(name);
+	if (slug === '') throw new EntityGraphError(400, 'A name needs at least one letter or digit.');
+	// The same name under another slug (a renamed name keeps its old slug):
+	// refuse rather than make a second, identical name (CODEX9 code review #2).
+	// Compared tidied and case-blind, under the graph lock.
+	const same = await client.query<{ display_name: string; canon: string | null }>(
+		`SELECT e.display_name, c.display_name AS canon
+		   FROM entities e LEFT JOIN entities c ON c.id = e.alias_of_entity_id
+		  WHERE e.entity_type = $1 AND lower(regexp_replace(btrim(e.display_name), '\\s+', ' ', 'g')) = lower($2)
+		  ORDER BY (e.alias_of_entity_id IS NULL) DESC, e.id
+		  LIMIT 1`,
+		[type, name]
+	);
+	if (same.rows[0]) {
+		const r = same.rows[0];
+		const which = r.canon ? `"${r.display_name}" already exists as a spelling of "${r.canon}". Choose "${r.canon}"` : `"${r.display_name}" already exists. Choose it`;
+		throw new EntityGraphError(409, `${which} from the list instead.`);
+	}
+	const ins = await client.query<{ id: string }>(
+		`INSERT INTO entities (slug, display_name, entity_type) VALUES ($1, $2, $3)
+		 ON CONFLICT (entity_type, slug) DO NOTHING RETURNING id`,
+		[slug, name, type]
+	);
+	if (!ins.rows[0]) {
+		const ex = await client.query<{ display_name: string; canon: string | null }>(
+			`SELECT e.display_name, c.display_name AS canon
+			   FROM entities e LEFT JOIN entities c ON c.id = e.alias_of_entity_id
+			  WHERE e.entity_type = $1 AND e.slug = $2`,
+			[type, slug]
+		);
+		const r = ex.rows[0];
+		const which = r?.canon ? `"${r.display_name}" already exists as a spelling of "${r.canon}". Choose "${r.canon}"` : `"${r?.display_name ?? name}" already exists. Choose it`;
+		throw new EntityGraphError(409, `${which} from the list instead.`);
+	}
+	const id = Number(ins.rows[0].id);
+	await audit(client, userId, 'entity_create', id, null, { display_name: name, entity_type: type, slug }, `Created ${type} "${name}"`);
+	return { id, display_name: name, entity_type: type, alias_of_entity_id: null };
+}
+
+export interface DayChangeResult {
+	/** Days moved or removed. */
+	changed: string[];
+	/** Of those, days that already linked to the destination: they only lost the old name. */
+	alreadyLinked: string[];
+	/** Days left alone, and why. */
+	leftOut: { date: string; why: string }[];
+	/** The destination's name (a new name's, when one was created). */
+	toName: string | null;
+	fromName: string;
+}
+
+interface DayChange {
+	dayIds: number[];
+	fromId: number;
+	/** Move to this name, or create `newName` and move to it; neither = remove ("Not a person"). */
+	toId?: number;
+	newName?: string;
+	userId: number;
+	/** The clue the list was filtered by: every day must still match it. */
+	clue?: string | null;
+	/**
+	 * A day the destination blocks (Gaylon said earlier it isn't about that
+	 * name): a single-day move by hand clears the block, as it always has,
+	 * and that's what makes "move it back" work; a bulk move leaves the day
+	 * out and reports it (CODEX 6, AGY2 1).
+	 */
+	overrideDestinationBlock: boolean;
+}
+
+/**
+ * Move days from one name to another, or remove them from a name. One path
+ * for a single "move to…", a bulk "Move all N", and "Not a person"
+ * (td-7e04c0, docs/2026-12-04-entity-sorting-plan.md "Shared rules").
+ *
+ * Acts on exactly the posted days, never "whatever matches now". All or
+ * nothing: if any day no longer links to the name, or no longer matches
+ * the clue, nothing changes and the admin is told to reload. Days the
+ * destination blocks (bulk only) are left out and reported.
+ *
+ * Per day changed: every link into the source family goes; the destination
+ * gets a human link; the source gets a block ('moved' or 'removed') so
+ * re-extraction can't bring it back; stored Claude checks on either name
+ * are dropped; one audit row.
+ */
+async function changeDays(client: Client, o: DayChange): Promise<DayChangeResult> {
+	const ids = [...new Set(o.dayIds.map(Number))].sort((a, b) => a - b);
+	if (ids.length === 0) throw new EntityGraphError(400, 'Choose at least one day.');
+	if (ids.length > MAX_BULK_DAYS) throw new EntityGraphError(400, `At most ${MAX_BULK_DAYS} days at a time.`);
+	if (o.toId !== undefined && o.toId === o.fromId) throw new EntityGraphError(400, 'Choose a different name to move this day to.');
+	const single = ids.length === 1;
+
+	await lockGraph(client);
+	await lockDays(client, ids);
+	const dates = await lockDayRows(client, ids);
+	const rows = await loadEntities(client, o.toId !== undefined ? [o.fromId, o.toId] : [o.fromId]);
+	const from = need(rows, o.fromId, 'The name');
+	needCanonical(from);
+	let to: EntityRow | null = null;
+	if (o.toId !== undefined) {
+		to = need(rows, o.toId, 'The name to move to');
+		needCanonical(to);
+		if (to.entity_type !== from.entity_type) throw new EntityGraphError(409, 'A day can only move to a name of the same kind.');
+	}
+
+	const gone = ids.filter((id) => !dates.has(id));
+	if (gone.length > 0) {
+		throw new EntityGraphError(404, single ? 'That day no longer exists.' : `${gone.length} of these days no longer exist. Nothing was changed. Reload the page.`);
+	}
+	const date = (id: number) => dates.get(id)!;
+
+	const linked = await client.query<{ day_id: number }>(
+		`SELECT DISTINCT day_id FROM day_entities WHERE day_id = ANY($1::int[]) AND entity_id IN ${FAMILY_SQL(2)}`,
+		[ids, from.id]
+	);
+	const linkedSet = new Set(linked.rows.map((r) => Number(r.day_id)));
+	const stale = ids.filter((id) => !linkedSet.has(id)).map(date);
+	if (stale.length > 0) {
+		throw new EntityGraphError(
+			409,
+			single
+				? `${stale[0]} no longer mentions "${from.display_name}". Reload the page.`
+				: `${stale.length} of these days no longer mention "${from.display_name}" (${listDates(stale)}). Nothing was changed. Reload the page.`
+		);
+	}
+	if (o.clue) {
+		const m = await client.query<{ id: number }>(
+			`SELECT cd.id FROM calendar_days cd WHERE cd.id = ANY($1::int[]) AND ${CLUE_SQL(2)}`,
+			[ids, cluePgPattern(o.clue)]
+		);
+		const still = new Set(m.rows.map((r) => Number(r.id)));
+		const lost = ids.filter((id) => !still.has(id)).map(date);
+		if (lost.length > 0) {
+			throw new EntityGraphError(
+				409,
+				`${lost.length} of these days no longer mention "${o.clue}" (${listDates(lost)}). Nothing was changed. Reload the page.`
+			);
+		}
+	}
+
+	// Every check passed: only now make the new name.
+	if (o.newName !== undefined) to = await createEntityLocked(client, o.newName, from.entity_type, o.userId);
+
+	const leftOut: { date: string; why: string }[] = [];
+	let act = ids;
+	const alreadyLinked = new Set<number>();
+	if (to) {
+		const blocked = await client.query<{ day_id: number }>(
+			`SELECT day_id FROM day_entity_blocks WHERE day_id = ANY($1::int[]) AND entity_id = $2`,
+			[ids, to.id]
+		);
+		const blockedSet = new Set(blocked.rows.map((r) => Number(r.day_id)));
+		if (!o.overrideDestinationBlock && blockedSet.size > 0) {
+			act = ids.filter((id) => !blockedSet.has(id));
+			for (const id of ids) {
+				if (blockedSet.has(id)) leftOut.push({ date: date(id), why: `you earlier said it isn't about "${to.display_name}"` });
+			}
+		}
+		if (act.length > 0) {
+			const al = await client.query<{ day_id: number }>(
+				`SELECT DISTINCT day_id FROM day_entities WHERE day_id = ANY($1::int[]) AND entity_id IN ${FAMILY_SQL(2)}`,
+				[act, to.id]
+			);
+			for (const r of al.rows) alreadyLinked.add(Number(r.day_id));
+		}
+	}
+
+	if (act.length > 0) {
+		const removed = await client.query<{ day_id: number; entity_id: string; source: string }>(
+			`DELETE FROM day_entities WHERE day_id = ANY($1::int[]) AND entity_id IN ${FAMILY_SQL(2)}
+			 RETURNING day_id, entity_id, source`,
+			[act, from.id]
+		);
+		if (to) {
+			await client.query(
+				`INSERT INTO day_entities (day_id, entity_id, source, confidence_score)
+				 SELECT d, $2, 'human', NULL FROM unnest($1::int[]) AS d
+				 ON CONFLICT (day_id, entity_id) DO UPDATE SET source = 'human', confidence_score = NULL`,
+				[act, to.id]
+			);
+			await client.query(
+				`INSERT INTO day_entity_blocks (day_id, entity_id, blocked_by, reason)
+				 SELECT d, $2, $3, 'moved' FROM unnest($1::int[]) AS d
+				 ON CONFLICT (day_id, entity_id) DO NOTHING`,
+				[act, from.id, o.userId]
+			);
+			if (o.overrideDestinationBlock) {
+				await client.query(`DELETE FROM day_entity_blocks WHERE day_id = ANY($1::int[]) AND entity_id = $2`, [act, to.id]);
+			}
+		} else {
+			// A day already blocked as 'moved' becomes 'removed', with this decision's who and when (AGY2 5).
+			await client.query(
+				`INSERT INTO day_entity_blocks (day_id, entity_id, blocked_by, reason)
+				 SELECT d, $2, $3, 'removed' FROM unnest($1::int[]) AS d
+				 ON CONFLICT (day_id, entity_id) DO UPDATE SET reason = 'removed', blocked_by = EXCLUDED.blocked_by, blocked_at = NOW()`,
+				[act, from.id, o.userId]
+			);
+		}
+		await client.query(`DELETE FROM entity_cleanup_checks WHERE main_id = ANY($1::bigint[]) OR candidate_id = ANY($1::bigint[])`, [
+			to ? [from.id, to.id] : [from.id]
+		]);
+		const linksOf = new Map<number, { entity_id: number; source: string }[]>();
+		for (const r of removed.rows) {
+			const d = Number(r.day_id);
+			if (!linksOf.has(d)) linksOf.set(d, []);
+			linksOf.get(d)!.push({ entity_id: Number(r.entity_id), source: r.source });
+		}
+		for (const id of act) {
+			const before = { day: date(id), entity_id: from.id, display_name: from.display_name, links: linksOf.get(id) ?? [] };
+			if (to) {
+				await audit(client, o.userId, 'entity_move_day', from.id, before, { day: date(id), entity_id: to.id, display_name: to.display_name },
+					`Moved ${date(id)} from "${from.display_name}" to "${to.display_name}" (${from.entity_type})`);
+			} else {
+				await audit(client, o.userId, 'entity_remove_day', from.id, before, { day: date(id), reason: 'removed' },
+					`Removed ${date(id)} from "${from.display_name}": not this ${from.entity_type}`);
+			}
+		}
+	}
+
+	return {
+		changed: act.map(date),
+		alreadyLinked: act.filter((id) => alreadyLinked.has(id)).map(date),
+		leftOut,
+		toName: to?.display_name ?? null,
+		fromName: from.display_name
+	};
+}
+
+/**
+ * One day by hand: it isn't about `fromId`'s family, it's about `toId`
+ * (td-c6e871). Clears any block of toId on the day, so moving a day back
+ * works. 409 if the day no longer mentions fromId (another tab moved it).
  */
 export async function moveDay(client: Client, dayId: number, fromId: number, toId: number, userId: number): Promise<void> {
-	if (fromId === toId) throw new EntityGraphError(400, 'Choose a different name to move this day to.');
+	await changeDays(client, { dayIds: [dayId], fromId, toId, userId, overrideDestinationBlock: true });
+}
+
+/**
+ * Move days to a name, or to a new name made on the spot (td-7e04c0). A
+ * single day by hand overrides a destination block; a bulk move leaves
+ * those days out.
+ */
+export async function moveDays(
+	client: Client,
+	o: {
+		dayIds: number[];
+		fromId: number;
+		target: { toId: number } | { newName: string };
+		userId: number;
+		clue?: string | null;
+		/**
+		 * Only the single-day "move to…" passes true. Never inferred from how
+		 * many days were posted: "Move all 1" is still a bulk move and must
+		 * not undo an earlier decision (CODEX9 code review #1).
+		 */
+		overrideDestinationBlock: boolean;
+	}
+): Promise<DayChangeResult> {
+	return changeDays(client, {
+		dayIds: o.dayIds,
+		fromId: o.fromId,
+		...('toId' in o.target ? { toId: o.target.toId } : { newName: o.target.newName }),
+		userId: o.userId,
+		clue: o.clue,
+		overrideDestinationBlock: o.overrideDestinationBlock
+	});
+}
+
+/** "Not a person" (td-7e04c0 Part 2): these days aren't about the name, nor anyone listed. */
+export async function removeDays(
+	client: Client,
+	o: { dayIds: number[]; fromId: number; userId: number; clue?: string | null }
+): Promise<DayChangeResult> {
+	return changeDays(client, { ...o, overrideDestinationBlock: false });
+}
+
+/**
+ * Put back one removed day (td-7e04c0 Part 2). Acts only if the exact
+ * removal the admin saw is still there (`blockedAt`, as `blocked_at::text`);
+ * otherwise nothing changes (CODEX 2). Then the day links to the name by
+ * hand, as if never removed.
+ */
+export async function putBack(client: Client, dayId: number, entityId: number, blockedAt: string, userId: number): Promise<{ date: string; name: string }> {
 	await lockGraph(client);
 	await lockDays(client, [dayId]);
-	const rows = await loadEntities(client, [fromId, toId]);
-	const from = need(rows, fromId, 'The name');
-	const to = need(rows, toId, 'The name to move to');
-	needCanonical(from);
-	needCanonical(to);
-	if (from.entity_type !== to.entity_type) throw new EntityGraphError(409, 'A day can only move to a name of the same kind.');
-
-	const day = await client.query<{ entry_date: string }>(`SELECT entry_date::text FROM calendar_days WHERE id = $1`, [dayId]);
-	if (!day.rows[0]) throw new EntityGraphError(404, 'That day no longer exists.');
-	const removed = await client.query<{ entity_id: string; source: string }>(
-		`DELETE FROM day_entities
-		  WHERE day_id = $1 AND entity_id IN (SELECT id FROM entities WHERE id = $2 OR alias_of_entity_id = $2)
-		  RETURNING entity_id, source`,
-		[dayId, fromId]
+	const dates = await lockDayRows(client, [dayId]);
+	const rows = await loadEntities(client, [entityId]);
+	const e = need(rows, entityId, 'That name');
+	needCanonical(e);
+	const date = dates.get(dayId);
+	if (!date) throw new EntityGraphError(404, 'That day no longer exists.');
+	const del = await client.query(
+		`DELETE FROM day_entity_blocks WHERE day_id = $1 AND entity_id = $2 AND reason = 'removed' AND blocked_at = $3::timestamptz RETURNING day_id`,
+		[dayId, entityId, blockedAt]
 	);
-	if (removed.rows.length === 0) {
-		throw new EntityGraphError(409, `${day.rows[0].entry_date} no longer mentions "${from.display_name}". Reload the page.`);
-	}
+	if (del.rowCount === 0) throw new EntityGraphError(409, `${date} has changed since you looked. Nothing was changed. Reload the page.`);
 	await client.query(
 		`INSERT INTO day_entities (day_id, entity_id, source, confidence_score) VALUES ($1, $2, 'human', NULL)
 		 ON CONFLICT (day_id, entity_id) DO UPDATE SET source = 'human', confidence_score = NULL`,
-		[dayId, toId]
+		[dayId, entityId]
 	);
-	await client.query(
-		`INSERT INTO day_entity_blocks (day_id, entity_id, blocked_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-		[dayId, fromId, userId]
-	);
-	await client.query(`DELETE FROM day_entity_blocks WHERE day_id = $1 AND entity_id = $2`, [dayId, toId]);
-	await client.query(`DELETE FROM entity_cleanup_checks WHERE main_id = ANY($1::bigint[]) OR candidate_id = ANY($1::bigint[])`, [
-		[fromId, toId]
-	]);
-	await audit(
-		client,
-		userId,
-		'entity_move_day',
-		fromId,
-		{ day: day.rows[0].entry_date, entity_id: fromId, display_name: from.display_name, links: removed.rows.map((r) => ({ entity_id: Number(r.entity_id), source: r.source })) },
-		{ day: day.rows[0].entry_date, entity_id: toId, display_name: to.display_name },
-		`Moved ${day.rows[0].entry_date} from "${from.display_name}" to "${to.display_name}" (${from.entity_type})`
-	);
+	await client.query(`DELETE FROM entity_cleanup_checks WHERE $1 IN (main_id, candidate_id)`, [entityId]);
+	await audit(client, userId, 'entity_restore_day', entityId, { day: date, reason: 'removed', blocked_at: blockedAt }, { day: date, entity_id: entityId },
+		`Put ${date} back on "${e.display_name}" (${e.entity_type})`);
+	return { date, name: e.display_name };
+}
+
+/**
+ * Rename, under the graph lock and a row lock (AGY2 8): a Claude sorting
+ * proposal names a person by id and checks the name is unchanged when the
+ * group is accepted, so a rename must not slip in between.
+ */
+export async function renameEntity(client: Client, id: number, rawName: string, userId: number): Promise<void> {
+	const name = rawName.replace(/\s+/g, ' ').trim();
+	if (name === '') throw new EntityGraphError(400, 'Display name is required');
+	if (name.length > MAX_DISPLAY_NAME_LENGTH) throw new EntityGraphError(400, `Display name must be ${MAX_DISPLAY_NAME_LENGTH} characters or fewer`);
+	await lockGraph(client);
+	const rows = await loadEntities(client, [id]);
+	const e = need(rows, id, 'That name');
+	if (e.display_name === name) return;
+	await client.query(`UPDATE entities SET display_name = $2 WHERE id = $1`, [id, name]);
+	await audit(client, userId, 'entity_rename', id, { display_name: e.display_name }, { display_name: name },
+		`Renamed ${e.entity_type} "${e.display_name}" → "${name}"`);
 }
 
 /** Mark two names as different people/places/events; never suggested together again. */

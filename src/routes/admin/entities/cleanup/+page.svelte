@@ -119,6 +119,22 @@
 	});
 
 	let message = $state('');
+	// With a removal: where its "Removed days" live once this card is gone
+	// (a name with no days left drops off this page: td-7e04c0, CODEX 7).
+	let messageLink = $state<{ href: string; label: string } | null>(null);
+	let statusEl: HTMLElement | undefined = $state();
+	function mentionsChanged(text: string, link?: { href: string; label: string }) {
+		errorText = '';
+		message = text;
+		messageLink = link ?? null;
+		// The card whose list made the change may have left the page with it
+		// (its name has no days left): don't leave focus on the page body
+		// (CODEX9 code review #7).
+		void tick().then(() => {
+			const a = document.activeElement;
+			if (!a || a === document.body) statusEl?.focus();
+		});
+	}
 	let errorText = $state('');
 	$effect(() => {
 		if (form && 'error' in form && form.error) errorText = String(form.error);
@@ -256,6 +272,7 @@
 			} else if (result.type === 'success') {
 				errorText = '';
 				message = String(result.data?.done ?? 'Done.');
+				messageLink = null;
 			}
 			after?.();
 			await update({ reset: false });
@@ -287,8 +304,8 @@
 		{/each}
 	</nav>
 
-	<div class="status" role="status">
-		{#if message}<p class="ok">{message}</p>{/if}
+	<div class="status" role="status" tabindex="-1" bind:this={statusEl}>
+		{#if message}<p class="ok">{message}{#if messageLink}{' '}<a href={messageLink.href}>{messageLink.label}</a>{/if}</p>{/if}
 	</div>
 	{#if errorText}
 		<div class="error-banner" role="alert">
@@ -341,7 +358,7 @@
 				</div>
 				<details class="entries" ontoggle={(e) => markOpened(`m${g.main.id}`, e)}>
 					<summary>Entries for {g.main.name}</summary>
-					{#if opened[`m${g.main.id}`]}<EntityMentions entityId={g.main.id} options={data.canonical} back={backTo(g.main.id)} />{/if}
+					{#if opened[`m${g.main.id}`]}<EntityMentions entityId={g.main.id} options={data.canonical} back={backTo(g.main.id)} onchanged={mentionsChanged} />{/if}
 				</details>
 
 				<ul class="cands">
@@ -375,7 +392,7 @@
 							{/if}
 							<details class="entries" ontoggle={(e) => markOpened(`c${g.main.id}:${c.id}`, e)}>
 								<summary>Entries for {c.name}</summary>
-								{#if opened[`c${g.main.id}:${c.id}`]}<EntityMentions entityId={c.id} options={data.canonical} back={backTo(g.main.id)} />{/if}
+								{#if opened[`c${g.main.id}:${c.id}`]}<EntityMentions entityId={c.id} options={data.canonical} back={backTo(g.main.id)} onchanged={mentionsChanged} />{/if}
 							</details>
 							<div class="cand-actions" role="group" aria-label="Is {c.name} the same {kindWord[data.type]} as {g.main.name}?">
 								<span class="ask">Same {kindWord[data.type]} as "{g.main.name}"?</span>
