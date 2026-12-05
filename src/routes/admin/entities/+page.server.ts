@@ -1,5 +1,5 @@
 import { query } from '$lib/db';
-import { error, fail } from '@sveltejs/kit';
+import { error, fail, isActionFailure } from '@sveltejs/kit';
 import { MAX_BULK_DAYS } from '$lib/entity-sorting';
 import { normalizeClue } from '$lib/clue';
 import {
@@ -11,6 +11,7 @@ import {
 	removeDays,
 	renameEntity,
 	setAlias,
+	setNote,
 	toId,
 	UNUSED_SQL,
 	type DayChangeResult
@@ -68,6 +69,8 @@ interface EntityRow {
 	removed_count: number;
 	/** Delete would succeed (UNUSED_SQL), so the button is shown (AGY2 8). */
 	is_unused: boolean;
+	/** "Who is this?" (td-2b4172): shown in the merge and alias boxes, which join notes. */
+	note: string | null;
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -89,7 +92,8 @@ export const load: PageServerLoad = async ({ locals }) => {
 		        alias.display_name AS alias_of_display_name, alias.slug AS alias_of_slug,
 		        CASE WHEN e.alias_of_entity_id IS NULL THEN COALESCE(fam.n, 0) ELSE COALESCE(direct.n, 0) END AS mention_count,
 		        COALESCE(rem.n, 0) AS removed_count,
-		        (${UNUSED_SQL('e')}) AS is_unused
+		        (${UNUSED_SQL('e')}) AS is_unused,
+		        e.metadata->>'note' AS note
 		   FROM entities e
 		   LEFT JOIN entities alias ON alias.id = e.alias_of_entity_id
 		   LEFT JOIN direct ON direct.entity_id = e.id
@@ -210,6 +214,18 @@ export const actions: Actions = {
 		if (dayId === null || entityId === null || !valid) return fail(400, { error: 'Invalid request' });
 		const r = await graphWrite((client) => putBack(client, dayId, entityId, blockedAt as string, Number(locals.user!.id)));
 		return 'date' in r ? { done: `Put ${r.date} back on "${r.name}".` } : r;
+	},
+
+	/** The "Who is this?" note Claude reads when sorting (td-2b4172). `shown` is the note the box started from. */
+	setNote: async ({ request, locals }) => {
+		requireAdmin(locals);
+		const data = await request.formData();
+		const id = toId(data.get('id'));
+		const note = data.get('note');
+		const shown = data.get('shown');
+		if (id === null || typeof note !== 'string' || typeof shown !== 'string') return fail(400, { error: 'Invalid request' });
+		const r = await graphWrite((client) => setNote(client, id, note, shown === '' ? null : shown, Number(locals.user!.id)));
+		return isActionFailure(r) ? r : { noteSaved: id };
 	},
 
 	delete: async ({ request, locals }) => {

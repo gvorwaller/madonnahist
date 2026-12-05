@@ -6,8 +6,21 @@
 	import { enhance } from '$lib/forms';
 	import EntityPicker from '$lib/components/EntityPicker.svelte';
 	import EntityMentions from '$lib/components/EntityMentions.svelte';
+	import { joinNotes } from '$lib/entity-sort';
 
 	const { data } = $props();
+
+	/**
+	 * The main name's "Who is this?" note after `srcId` is merged into it or
+	 * made its alias, when that changes it (td-2b4172). Ids may arrive as
+	 * strings (BIGINT through node-pg): compared as numbers.
+	 */
+	function joinedNote(keepId: number, srcId: number): string | null {
+		const keep = data.entities.find((x) => Number(x.id) === Number(keepId));
+		const src = data.entities.find((x) => Number(x.id) === Number(srcId));
+		if (!src || src.note === null) return null;
+		return joinNotes(keep?.note ?? null, src.display_name, src.note);
+	}
 
 	const typeLabels: Record<string, string> = { person: 'People', place: 'Places', event: 'Events' };
 
@@ -306,7 +319,8 @@
 								</td>
 								<td class="slug-cell">{e.slug}</td>
 								<td class="col-num">
-									{#if e.mention_count > 0 || e.removed_count > 0}
+									<!-- A main person with no days still opens: its "Who is this?" note lives there (CODEX9 td-2b4172 #12). -->
+									{#if e.mention_count > 0 || e.removed_count > 0 || (e.alias_of_entity_id === null && e.entity_type === 'person')}
 										<button
 											class="mention-toggle"
 											onclick={() => toggleMentions(e.id)}
@@ -348,6 +362,10 @@
 												<button type="submit" class="btn btn-sm btn-primary" disabled={!aliasTargetId}>Save</button>
 												<button type="button" class="btn btn-sm btn-secondary" onclick={cancelAlias}>Cancel</button>
 											</div>
+											{#if aliasTargetId}
+												{@const joined = joinedNote(aliasTargetId, e.id)}
+												{#if joined}<p class="note-join">"Who is this?" note of the main name afterwards: “{joined}”</p>{/if}
+											{/if}
 										</form>
 									{:else if e.alias_of_display_name}
 										&rarr; {e.alias_of_display_name}
@@ -455,6 +473,10 @@
 						inputLabel="Merge target"
 					/>
 				</div>
+				{#if mergeDestination}
+					{@const joined = joinedNote(mergeDestination, mergeTarget.id)}
+					{#if joined}<p class="note-join">"Who is this?" note afterwards: “{joined}”</p>{/if}
+				{/if}
 				<div class="modal-actions">
 					<button class="btn-cancel" onclick={() => (mergeTarget = null)}>Cancel</button>
 					<form
@@ -482,6 +504,11 @@
 {/if}
 
 <style>
+	.note-join {
+		margin: 0.4rem 0 0;
+		font-size: 0.85rem;
+		color: #222;
+	}
 	.page {
 		max-width: 1020px;
 		margin: 0 auto;

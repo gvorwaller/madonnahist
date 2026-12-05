@@ -34,12 +34,17 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	const t = url.searchParams.get('type') ?? 'person';
 	const type = isEntityType(t) ? t : 'person';
 
-	const [{ groups, notSame }, checks, unused, canonical] = await Promise.all([
+	const [{ groups, notSame }, checks, unused, canonical, notes] = await Promise.all([
 		loadGroups(type),
 		loadChecks(type),
 		loadUnused(type),
 		query<{ id: string; display_name: string }>(
 			`SELECT id, display_name FROM entities WHERE entity_type = $1 AND alias_of_entity_id IS NULL ORDER BY display_name, id`,
+			[type]
+		),
+		// "Who is this?" notes (td-2b4172): the merge confirm shows how they'll be joined.
+		query<{ id: string; note: string }>(
+			`SELECT id, metadata->>'note' AS note FROM entities WHERE entity_type = $1 AND alias_of_entity_id IS NULL AND metadata ? 'note'`,
 			[type]
 		)
 	]);
@@ -70,7 +75,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		})),
 		unused,
 		notSame: notSame.pairs,
-		canonical: canonical.rows.map((r) => ({ id: Number(r.id), display_name: r.display_name }))
+		canonical: canonical.rows.map((r) => ({ id: Number(r.id), display_name: r.display_name })),
+		notes: Object.fromEntries(notes.rows.map((r) => [Number(r.id), r.note])) as Record<number, string>
 	};
 };
 

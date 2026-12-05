@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
+	import { invalidateAll } from '$app/navigation';
 	import { enhance } from '$lib/forms';
 	import EntityPicker from './EntityPicker.svelte';
 	import Modal from './Modal.svelte';
 	import { withBack } from '$lib/return-to';
 	import { clueParts, MAX_CLUE_LENGTH } from '$lib/clue';
 	import { MAX_BULK_DAYS } from '$lib/entity-sorting';
+	import { SORT_MIN_DAYS } from '$lib/entity-sort';
 
 	/**
 	 * The entries an entity is mentioned on, a page at a time, each with
@@ -78,6 +80,12 @@
 		familyName: string;
 		displayName: string;
 		entityType: string;
+		/** A main name's "Who is this?" note (td-2b4172); null on an alias. */
+		note: string | null;
+		/** A main name's whole family's day count; null on an alias. */
+		dayCount: number | null;
+		/** A Claude sort in progress, or proposals to review (td-2b4172). */
+		sortState: 'building' | 'ready' | null;
 	}
 
 	let loading = $state(true);
@@ -90,6 +98,11 @@
 	let familyName = $state('');
 	let displayName = $state('');
 	let entityType = $state('person');
+	let note = $state<string | null>(null);
+	let dayCount = $state<number | null>(null);
+	let sortState = $state<'building' | 'ready' | null>(null);
+	let noteBusy = $state(false);
+	let noteMsg = $state('');
 	let movingDay = $state<number | null>(null);
 	let moveTarget = $state<number | null>(null);
 	let moveNewName = $state<string | null>(null);
@@ -217,6 +230,9 @@
 			familyName = body.familyName;
 			displayName = body.displayName;
 			entityType = body.entityType;
+			note = body.note;
+			dayCount = body.dayCount;
+			sortState = body.sortState;
 			loadError = '';
 		} catch {
 			if (mine === seq) {
@@ -373,6 +389,62 @@
 </script>
 
 <div class="em">
+	{#if canonical && entityType === 'person'}
+		<!-- The note Claude reads when sorting a crowded name (td-2b4172). -->
+		<div class="who">
+			<form
+				method="POST"
+				action="/admin/entities?/setNote"
+				use:enhance={() => {
+					noteBusy = true;
+					noteMsg = '';
+					return async ({ result }) => {
+						noteBusy = false;
+						if (result.type === 'error') {
+							// No answer (network): keep what was typed and say so (CODEX9 td-2b4172 final pass #3).
+							noteMsg = "Couldn't reach the server, so the note may not have been saved. Reload the page to check before saving again.";
+							return;
+						}
+						if (result.type === 'failure') {
+							noteMsg = (result.data as { error?: string })?.error ?? "Couldn't save the note.";
+							return;
+						}
+						if (result.type === 'success') {
+							noteMsg = 'Note saved.';
+							// The page's own data too: its merge and alias boxes preview
+							// joined notes from it (CODEX9 td-2b4172 #12). This list reloads
+							// with it.
+							await invalidateAll();
+						}
+					};
+				}}
+			>
+				<input type="hidden" name="id" value={familyId} />
+				<input type="hidden" name="shown" value={note ?? ''} />
+				<label class="clue-label" for="note-{entityId}">Who is this?</label>
+				<div class="clue-row">
+					<input
+						id="note-{entityId}"
+						type="text"
+						name="note"
+						class="clue-input"
+						value={note ?? ''}
+						placeholder="e.g. Gaylon's brother; wife Carol"
+						autocomplete="off"
+					/>
+					<button type="submit" class="btn" disabled={noteBusy}>Save note</button>
+				</div>
+			</form>
+			{#if noteMsg}<p class="note-msg" role="status">{noteMsg}</p>{/if}
+			{#if sortState === 'ready'}
+				<a class="sort-link" href="/admin/entities/{familyId}/sort">Review Claude's proposals</a>
+			{:else if sortState === 'building'}
+				<a class="sort-link" href="/admin/entities/{familyId}/sort">Continue sorting with Claude</a>
+			{:else if dayCount !== null && dayCount >= SORT_MIN_DAYS}
+				<a class="sort-link" href="/admin/entities/{familyId}/sort">Sort these {dayCount} days with Claude</a>
+			{/if}
+		</div>
+	{/if}
 	{#if canonical}
 		<div class="clue-bar">
 			<label class="clue-label" for="clue-{entityId}">Show only days that also mention:</label>
@@ -709,6 +781,35 @@
 {/if}
 
 <style>
+	.who {
+		display: flex;
+		flex-direction: column;
+		gap: 0.3rem;
+		padding-bottom: 0.5rem;
+		border-bottom: 1px solid #e3e3e3;
+	}
+	.note-msg {
+		margin: 0;
+		font-size: 0.85rem;
+		color: #1a4731;
+		font-weight: 600;
+	}
+	.sort-link {
+		display: inline-flex;
+		align-items: center;
+		align-self: flex-start;
+		min-height: 44px;
+		padding: 0 0.9rem;
+		border: 1px solid #2a5f4c;
+		border-radius: 6px;
+		color: #1a4731;
+		font-weight: 600;
+		text-decoration: none;
+	}
+	.sort-link:focus-visible {
+		outline: 2px solid #1a4731;
+		outline-offset: 2px;
+	}
 	.em {
 		display: flex;
 		flex-direction: column;

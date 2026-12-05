@@ -39,6 +39,8 @@
 		"test:entity-matcher": "tsx scripts/test-entity-matcher.ts",
 		"test:entity-cleanup": "node scripts/test-entity-cleanup.mjs",
 		"test:entity-sorting": "node scripts/test-entity-sorting.mjs",
+		"test:entity-claude-sort": "node scripts/test-entity-claude-sort.mjs",
+		"test:entity-sort-prompt": "tsx scripts/test-entity-sort-prompt.ts",
 		"format": "prettier --write .",
 		"lint": "prettier --check ."
 	},

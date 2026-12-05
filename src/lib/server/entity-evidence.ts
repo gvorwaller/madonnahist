@@ -12,8 +12,10 @@
  * neither (an OCR'd spelling since corrected, or a renamed entity) is
  * labelled rather than faked.
  */
+import type pg from 'pg';
 import { query } from '$lib/db';
 import { clueJsRegex, cluePgPattern } from '$lib/clue';
+import { findName } from '$lib/entity-sort';
 
 export interface Snippet {
 	where: 'text' | 'note' | 'none';
@@ -50,15 +52,19 @@ export interface Family {
 	names: string[];
 }
 
-export async function loadFamily(id: number): Promise<Family | null> {
-	const self = await query<{ id: string; display_name: string; entity_type: string; alias_of_entity_id: string | null }>(
+/** Something to run queries on: the pool by default, or a transaction's client so reads share its snapshot. */
+type Db = { query: <T extends pg.QueryResultRow>(text: string, params?: unknown[]) => Promise<pg.QueryResult<T>> };
+const pool: Db = { query: (text, params) => query(text, params) };
+
+export async function loadFamily(id: number, db: Db = pool): Promise<Family | null> {
+	const self = await db.query<{ id: string; display_name: string; entity_type: string; alias_of_entity_id: string | null }>(
 		`SELECT id, display_name, entity_type, alias_of_entity_id FROM entities WHERE id = $1`,
 		[id]
 	);
 	const r = self.rows[0];
 	if (!r) return null;
 	if (r.alias_of_entity_id !== null) {
-		const canon = await query<{ display_name: string }>(`SELECT display_name FROM entities WHERE id = $1`, [r.alias_of_entity_id]);
+		const canon = await db.query<{ display_name: string }>(`SELECT display_name FROM entities WHERE id = $1`, [r.alias_of_entity_id]);
 		return {
 			id,
 			displayName: r.display_name,
@@ -69,7 +75,7 @@ export async function loadFamily(id: number): Promise<Family | null> {
 			names: [r.display_name]
 		};
 	}
-	const members = await query<{ id: string; display_name: string }>(
+	const members = await db.query<{ id: string; display_name: string }>(
 		`SELECT id, display_name FROM entities WHERE id = $1 OR alias_of_entity_id = $1 ORDER BY (id = $1) DESC, id`,
 		[id]
 	);
@@ -95,19 +101,18 @@ export function snippetFor(text: string | null, note: string | null, names: stri
 	] as const) {
 		const t = (raw ?? '').replace(/\s+/g, ' ').trim();
 		if (!t) continue;
-		const lower = t.toLowerCase();
-		for (const n of sorted) {
-			const idx = lower.indexOf(n.toLowerCase());
-			if (idx < 0) continue;
-			const start = Math.max(0, idx - radius);
-			const end = Math.min(t.length, idx + n.length + radius);
-			return {
-				where,
-				before: (start > 0 ? '…' : '') + t.slice(start, idx),
-				match: t.slice(idx, idx + n.length),
-				after: t.slice(idx + n.length, end) + (end < t.length ? '…' : '')
-			};
-		}
+		// Whole word first, so "Dan" is shown at "Dan and Carol", not inside an earlier "Dana" (CODEX9 td-2b4172 #9).
+		const hit = findName(t, sorted);
+		if (!hit) continue;
+		const { idx, len } = hit;
+		const start = Math.max(0, idx - radius);
+		const end = Math.min(t.length, idx + len + radius);
+		return {
+			where,
+			before: (start > 0 ? '…' : '') + t.slice(start, idx),
+			match: t.slice(idx, idx + len),
+			after: t.slice(idx + len, end) + (end < t.length ? '…' : '')
+		};
 	}
 	// `||`, not `??`: an empty corrected text with a note still shows the note (AGY2 8).
 	const t = (text || note || '').replace(/\s+/g, ' ').trim();
@@ -231,8 +236,8 @@ export function parseCursor(raw: string | null): { date: string; dayId: number }
  * span) one that falls outside it, since that's where a second person
  * hides. At most `max`.
  */
-export async function sampleDays(f: Family, max: number, span?: { first: string; last: string } | null): Promise<EvidenceDay[]> {
-	const all = await query<{ day_id: string; entry_date: string }>(
+export async function sampleDays(f: Family, max: number, span?: { first: string; last: string } | null, db: Db = pool): Promise<EvidenceDay[]> {
+	const all = await db.query<{ day_id: string; entry_date: string }>(
 		`SELECT DISTINCT cd.id AS day_id, cd.entry_date::text AS entry_date
 		   FROM day_entities de JOIN calendar_days cd ON cd.id = de.day_id
 		  WHERE de.entity_id = ANY($1::bigint[])
@@ -251,7 +256,7 @@ export async function sampleDays(f: Family, max: number, span?: { first: string;
 	add(Math.floor(rows.length / 2));
 	for (let i = 1; pick.length < max && i < rows.length; i++) add(Math.floor((i * rows.length) / max));
 	const ids = pick.map((i) => Number(rows[i].day_id));
-	const res = await query<DayRow>(`${DAY_SELECT} AND cd.id = ANY($2::int[]) GROUP BY cd.id ORDER BY cd.entry_date, cd.id`, [
+	const res = await db.query<DayRow>(`${DAY_SELECT} AND cd.id = ANY($2::int[]) GROUP BY cd.id ORDER BY cd.entry_date, cd.id`, [
 		f.memberIds,
 		ids
 	]);

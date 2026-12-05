@@ -36,6 +36,7 @@ import { withTransaction } from '$lib/db';
 import { ENTITY_DAY_LOCK_CLASS, ENTITY_GRAPH_LOCK } from '$lib/entity-locks';
 import { pairKey } from '$lib/entity-matcher';
 import { MAX_BULK_DAYS, MAX_DISPLAY_NAME_LENGTH } from '$lib/entity-sorting';
+import { MAX_NOTE_LENGTH, joinNotes } from '$lib/entity-sort';
 import { cluePgPattern } from '$lib/clue';
 import { CLUE_SQL } from '$lib/server/entity-evidence';
 import { slugifyTagLabel } from '$lib/server/tags';
@@ -67,6 +68,8 @@ interface EntityRow {
  * another name (deleting would cascade that decision away, and the next
  * extraction of the spelling would bring the dismissed suggestion back:
  * CODEX9 #5). Each is a human decision that only its own undo should remove.
+ * A "Who is this?" note (td-2b4172) is one too: a person made on the sort
+ * page and described, but not yet given any days, is kept.
  */
 export const UNUSED_SQL = (e: string) => `
 	${e}.alias_of_entity_id IS NULL
@@ -74,14 +77,15 @@ export const UNUSED_SQL = (e: string) => `
 	AND NOT EXISTS (SELECT 1 FROM entities al WHERE al.alias_of_entity_id = ${e}.id)
 	AND NOT EXISTS (SELECT 1 FROM day_entity_blocks b WHERE b.entity_id = ${e}.id)
 	AND NOT EXISTS (SELECT 1 FROM place_locations pl WHERE pl.entity_id = ${e}.id AND pl.decided_at IS NOT NULL)
-	AND NOT EXISTS (SELECT 1 FROM entity_not_same ns WHERE ${e}.id IN (ns.entity_a, ns.entity_b))`;
+	AND NOT EXISTS (SELECT 1 FROM entity_not_same ns WHERE ${e}.id IN (ns.entity_a, ns.entity_b))
+	AND NOT (${e}.metadata ? 'note')`;
 
 export function toId(v: unknown): number | null {
 	const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v) : NaN;
 	return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-async function lockGraph(client: Client): Promise<void> {
+export async function lockGraph(client: Client): Promise<void> {
 	await client.query('SELECT pg_advisory_xact_lock($1, $2)', [...ENTITY_GRAPH_LOCK]);
 }
 
@@ -219,7 +223,9 @@ async function carryPlace(client: Client, keep: EntityRow, src: EntityRow): Prom
 /**
  * Everything that follows `src`'s identity into `keep`'s family except its
  * day links: its aliases, its day blocks, its "not the same" pairs, its map
- * decision. Stored Claude checks about `src` are dropped (stale).
+ * decision, its "Who is this?" note. Stored Claude checks about `src` are
+ * dropped (stale), and so are its Claude sorts: a sort of `src` is about a
+ * name that no longer stands on its own (td-2b4172).
  */
 async function absorb(client: Client, keep: EntityRow, src: EntityRow): Promise<void> {
 	await client.query(`UPDATE entities SET alias_of_entity_id = $2 WHERE alias_of_entity_id = $1`, [src.id, keep.id]);
@@ -252,7 +258,46 @@ async function absorb(client: Client, keep: EntityRow, src: EntityRow): Promise<
 
 	await client.query(`DELETE FROM entity_cleanup_checks WHERE $1 IN (main_id, candidate_id)`, [src.id]);
 	await carryPlace(client, keep, src);
+	await carryNote(client, keep, src);
+	await retireSorts(client, src.id);
 }
+
+/**
+ * A Claude sort is about one name as it stood: "not a person" for "David"
+ * isn't a verdict about whatever the row is renamed to (CODEX9 td-2b4172
+ * code review #1). When the name is renamed, merged or made an alias, its
+ * building sort stops (no more paid calls) and its ready one is retired, so
+ * no old proposal is ever accepted against the new identity. Callers hold
+ * the graph lock; startRun takes it too, so a run can't be started on the
+ * old identity and survive this.
+ */
+async function retireSorts(client: Client, entityId: number): Promise<void> {
+	await client.query(
+		`UPDATE entity_sort_runs SET status = CASE status WHEN 'building' THEN 'abandoned' ELSE 'replaced' END
+		  WHERE entity_id = $1 AND status IN ('building', 'ready')`,
+		[entityId]
+	);
+}
+
+/**
+ * The note follows the family (td-2b4172, CODEX 11): a lone note moves to
+ * the survivor; two are joined as "survivor's note / Other Name: other
+ * note", which the merge confirm shows beforehand (joinNotes). The joined
+ * note may be longer than an edit allows; nothing is cut, and the editor
+ * asks for it to be shortened before the next save.
+ */
+async function carryNote(client: Client, keep: EntityRow, src: EntityRow): Promise<void> {
+	const res = await client.query<{ id: string; note: string | null }>(
+		`SELECT id, metadata->>'note' AS note FROM entities WHERE id = ANY($1::bigint[])`,
+		[[keep.id, src.id]]
+	);
+	const noteOf = (id: number) => res.rows.find((r) => Number(r.id) === id)?.note ?? null;
+	if (noteOf(src.id) === null) return;
+	const joined = joinNotes(noteOf(keep.id), src.display_name, noteOf(src.id));
+	await client.query(`UPDATE entities SET metadata = jsonb_set(metadata, '{note}', to_jsonb($2::text)) WHERE id = $1`, [keep.id, joined]);
+	await client.query(`UPDATE entities SET metadata = metadata - 'note' WHERE id = $1`, [src.id]);
+}
+
 
 /**
  * After two families join, a day can be both linked to the family and
@@ -421,6 +466,21 @@ async function lockDayRows(client: Client, dayIds: number[]): Promise<Map<number
 	return new Map(res.rows.map((r) => [Number(r.id), r.entry_date]));
 }
 
+/**
+ * The locks every change to these days' links takes, in the shared order
+ * (graph, day advisory locks, day rows): for a caller that checks something
+ * of its own before calling moveDays/removeDays in the same transaction
+ * (accepting a Claude sorting group, td-2b4172). Taking them again inside
+ * changeDays is harmless: advisory and row locks are re-entrant within one
+ * transaction. Returns each existing day's date.
+ */
+export async function lockForDayChange(client: Client, dayIds: number[]): Promise<Map<number, string>> {
+	const ids = [...new Set(dayIds.map(Number))].sort((a, b) => a - b);
+	await lockGraph(client);
+	await lockDays(client, ids);
+	return lockDayRows(client, ids);
+}
+
 const listDates = (dates: string[]) =>
 	dates.length <= 3 ? dates.join(', ') : `${dates.slice(0, 3).join(', ')} and ${dates.length - 3} more`;
 
@@ -482,7 +542,7 @@ export interface DayChangeResult {
 	/** Of those, days that already linked to the destination: they only lost the old name. */
 	alreadyLinked: string[];
 	/** Days left alone, and why. */
-	leftOut: { date: string; why: string }[];
+	leftOut: { dayId: number; date: string; why: string }[];
 	/** The destination's name (a new name's, when one was created). */
 	toName: string | null;
 	fromName: string;
@@ -579,7 +639,7 @@ async function changeDays(client: Client, o: DayChange): Promise<DayChangeResult
 	// Every check passed: only now make the new name.
 	if (o.newName !== undefined) to = await createEntityLocked(client, o.newName, from.entity_type, o.userId);
 
-	const leftOut: { date: string; why: string }[] = [];
+	const leftOut: { dayId: number; date: string; why: string }[] = [];
 	let act = ids;
 	const alreadyLinked = new Set<number>();
 	if (to) {
@@ -591,7 +651,7 @@ async function changeDays(client: Client, o: DayChange): Promise<DayChangeResult
 		if (!o.overrideDestinationBlock && blockedSet.size > 0) {
 			act = ids.filter((id) => !blockedSet.has(id));
 			for (const id of ids) {
-				if (blockedSet.has(id)) leftOut.push({ date: date(id), why: `you earlier said it isn't about "${to.display_name}"` });
+				if (blockedSet.has(id)) leftOut.push({ dayId: id, date: date(id), why: `you earlier said it isn't about "${to.display_name}"` });
 			}
 		}
 		if (act.length > 0) {
@@ -757,8 +817,51 @@ export async function renameEntity(client: Client, id: number, rawName: string, 
 	const e = need(rows, id, 'That name');
 	if (e.display_name === name) return;
 	await client.query(`UPDATE entities SET display_name = $2 WHERE id = $1`, [id, name]);
+	// Sorts are keyed by the main name: renaming one of its spellings changes
+	// what that family's proposals were about too (CODEX9 td-2b4172 round 2 #1).
+	await retireSorts(client, e.alias_of_entity_id ?? id);
 	await audit(client, userId, 'entity_rename', id, { display_name: e.display_name }, { display_name: name },
 		`Renamed ${e.entity_type} "${e.display_name}" → "${name}"`);
+}
+
+/**
+ * A new person (or place, event) with no days yet, made from the Claude
+ * sorting page's "Add a person" (td-2b4172). Same rules as a new name made
+ * from "move to…".
+ */
+export async function createEntity(client: Client, name: string, type: EntityType, userId: number): Promise<{ id: number; name: string }> {
+	await lockGraph(client);
+	const e = await createEntityLocked(client, name, type, userId);
+	return { id: e.id, name: e.display_name };
+}
+
+/**
+ * The one-line "Who is this?" note Claude reads when sorting (td-2b4172,
+ * CODEX 11, AGY2 5). Canonical names only: an alias's note would never be
+ * read. Edited with jsonb_set so other metadata keys survive; a blank note
+ * removes the key rather than storing "". `shown` is the note the editor
+ * started from: if it changed meanwhile (another tab, a merge that joined
+ * two notes), nothing is saved.
+ */
+export async function setNote(client: Client, id: number, rawNote: string, shown: string | null, userId: number): Promise<string | null> {
+	const note = rawNote.replace(/\s+/g, ' ').trim();
+	if (note.length > MAX_NOTE_LENGTH) throw new EntityGraphError(400, `A note must be ${MAX_NOTE_LENGTH} characters or fewer.`);
+	await lockGraph(client);
+	const rows = await loadEntities(client, [id]);
+	const e = need(rows, id, 'That name');
+	needCanonical(e);
+	const cur = await client.query<{ note: string | null }>(`SELECT metadata->>'note' AS note FROM entities WHERE id = $1`, [id]);
+	const before = cur.rows[0]?.note ?? null;
+	if ((before ?? '') !== (shown ?? '')) {
+		throw new EntityGraphError(409, `The note for "${e.display_name}" changed since you looked. Reload the page.`);
+	}
+	const after = note === '' ? null : note;
+	if (after === before) return after;
+	if (after === null) await client.query(`UPDATE entities SET metadata = metadata - 'note' WHERE id = $1`, [id]);
+	else await client.query(`UPDATE entities SET metadata = jsonb_set(metadata, '{note}', to_jsonb($2::text)) WHERE id = $1`, [id, after]);
+	await audit(client, userId, 'entity_note', id, { note: before }, { note: after },
+		after === null ? `Cleared the note on "${e.display_name}"` : `Set the note on "${e.display_name}"`);
+	return after;
 }
 
 /** Mark two names as different people/places/events; never suggested together again. */
@@ -813,7 +916,7 @@ export async function deleteUnused(client: Client, id: number, userId: number): 
 	if (deleted.rowCount === 0) {
 		throw new EntityGraphError(
 			409,
-			'Cannot delete: it is an alias (a spelling to keep), or has mentions, aliases, moved-day records, a map decision or a "not the same" mark'
+			'Cannot delete: it is an alias (a spelling to keep), or has mentions, aliases, moved-day records, a map decision, a "not the same" mark or a "Who is this?" note'
 		);
 	}
 	const b = before.rows[0];

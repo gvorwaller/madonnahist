@@ -2,6 +2,8 @@ import { error, json } from '@sveltejs/kit';
 import { familyDays, loadFamily, parseCursor } from '$lib/server/entity-evidence';
 import { toId } from '$lib/server/entity-graph';
 import { normalizeClue } from '$lib/clue';
+import { query } from '$lib/db';
+import { sortStateOf } from '$lib/server/entity-sort';
 import type { RequestHandler } from './$types';
 
 const DEFAULT_LIMIT = 15;
@@ -38,6 +40,20 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
 	const clue = rawClue === null || rawClue.trim() === '' ? null : normalizeClue(rawClue);
 	if (rawClue !== null && rawClue.trim() !== '' && clue === null) error(400, 'Clue too long');
 	const { days, next, total } = await familyDays(family, { after: parseCursor(url.searchParams.get('after')), limit, clue });
+	// A main name's "Who is this?" note and its whole family's day count, for
+	// the note box and "Sort these days with Claude" (td-2b4172).
+	const meta =
+		family.canonicalId === family.id
+			? (
+					await query<{ note: string | null; n: number }>(
+						`SELECT e.metadata->>'note' AS note,
+						        (SELECT count(DISTINCT de.day_id)::int FROM day_entities de
+						          WHERE de.entity_id = ANY($2::bigint[])) AS n
+						   FROM entities e WHERE e.id = $1`,
+						[family.id, family.memberIds]
+					)
+				).rows[0]
+			: undefined;
 
 	return json({
 		displayName: family.displayName,
@@ -54,6 +70,9 @@ export const GET: RequestHandler = async ({ params, locals, url }) => {
 		})),
 		next,
 		total,
+		note: meta?.note ?? null,
+		dayCount: meta?.n ?? null,
+		sortState: family.canonicalId === family.id ? await sortStateOf(family.id) : null,
 		truncated: next !== null
 	});
 };

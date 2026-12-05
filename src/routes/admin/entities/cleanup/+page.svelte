@@ -4,6 +4,7 @@
 	import { enhance } from '$lib/forms';
 	import Modal from '$lib/components/Modal.svelte';
 	import EntityMentions from '$lib/components/EntityMentions.svelte';
+	import { joinNotes } from '$lib/entity-sort';
 	import { MAX_CHECK_CANDIDATES, type Verdict } from '$lib/entity-check';
 
 	/**
@@ -491,6 +492,10 @@
 	{@const all = [ask.main, ...ask.cands]}
 	{@const keepName = all.find((n) => n.id === ask.keepId)?.name ?? ask.main.name}
 	{@const changed = ask.cands.filter((c) => live[`${ask.main.id}:${c.id}:${c.fp}`] === 'changed')}
+	{@const joined = all
+		.filter((n) => n.id !== ask.keepId)
+		.reduce<string | null>((acc, n) => joinNotes(acc, n.name, data.notes[n.id] ?? null), data.notes[ask.keepId] ?? null)}
+	{@const notesChange = all.some((n) => n.id !== ask.keepId && data.notes[n.id] !== undefined)}
 	<Modal labelledby="same-h" onclose={() => (sameAsk = null)}>
 		<div class="modal-overlay">
 			<div class="modal-content">
@@ -515,6 +520,9 @@
 						</label>
 					{/each}
 				</fieldset>
+				{#if notesChange && joined}
+					<p class="note-join">"Who is this?" note afterwards: “{joined}”</p>
+				{/if}
 				<p>This can't be undone.</p>
 				{#if changed.length > 0}
 					<p class="warn" role="alert">
@@ -574,6 +582,10 @@
 {/if}
 
 <style>
+	.note-join {
+		font-size: 0.9rem;
+		color: #222;
+	}
 	.page {
 		max-width: 900px;
 		margin: 0 auto;

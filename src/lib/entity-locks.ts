@@ -10,3 +10,10 @@
 export const ENTITY_GRAPH_LOCK: readonly [number, number] = [81010, 0];
 /** Second argument is the calendar_days.id. */
 export const ENTITY_DAY_LOCK_CLASS = 81011;
+/**
+ * Claude sorting of one name (td-2b4172): second argument is the sorted
+ * entity's id folded into int4. Serializes starting, stepping, finishing
+ * and abandoning that name's runs. Always taken after the graph lock when
+ * both are held, never before it.
+ */
+export const ENTITY_SORT_LOCK_CLASS = 81012;
